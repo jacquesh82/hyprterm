@@ -1,0 +1,150 @@
+--- a/src/image/vector.rs
++++ b/src/image/vector.rs
+@@ -39,11 +39,44 @@
+     svg_hits: FxHashSet<u64>,
+     rasterized_hits: FxHashSet<(u64, u32, u32, ColorFilter)>,
+     should_trim: bool,
+-    fontdb: Option<Arc<usvg::fontdb::Database>>,
+ }
+ 
+ type ColorFilter = Option<[u8; 4]>;
+ 
++/// hyprdesk : base de polices des SVG, commune à tout le processus.
++///
++/// L'original en chargeait une par cache, c'est-à-dire par moteur de rendu,
++/// donc par surface : chaque tiroir ouvert relisait toutes les polices du
++/// système sur le fil principal (MLG-156). Elle n'est chargée qu'une fois,
++/// et seulement pour un SVG qui porte du texte (ou compressé, illisible
++/// avant décodage) ; les icônes reçoivent une base vide.
++fn shared_fontdb(data: &[u8]) -> Arc<usvg::fontdb::Database> {
++    use std::sync::OnceLock;
++    static EMPTY: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
++    static SYSTEM: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
++    let gzip = data.starts_with(&[0x1f, 0x8b]);
++    if gzip || data.windows(5).any(|w| w == b"<text") {
++        SYSTEM
++            .get_or_init(|| {
++                let mut fontdb = usvg::fontdb::Database::new();
++                fontdb.load_system_fonts();
++                Arc::new(fontdb)
++            })
++            .clone()
++    } else {
++        EMPTY
++            .get_or_init(|| Arc::new(usvg::fontdb::Database::new()))
++            .clone()
++    }
++}
++
++fn svg_options(data: &[u8]) -> usvg::Options<'static> {
++    usvg::Options {
++        fontdb: shared_fontdb(data),
++        ..usvg::Options::default()
++    }
++}
++
+ impl Cache {
+     /// Load svg
+     pub fn load(&mut self, handle: &svg::Handle) -> &Svg {
+@@ -51,32 +84,18 @@
+             return self.svgs.get(&handle.id()).unwrap();
+         }
+ 
+-        // TODO: Reuse `cosmic-text` font database
+-        if self.fontdb.is_none() {
+-            let mut fontdb = usvg::fontdb::Database::new();
+-            fontdb.load_system_fonts();
+-
+-            self.fontdb = Some(Arc::new(fontdb));
+-        }
+-
+-        let options = usvg::Options {
+-            fontdb: self
+-                .fontdb
+-                .as_ref()
+-                .expect("fontdb must be initialized")
+-                .clone(),
+-            ..usvg::Options::default()
+-        };
+-
++        // hyprdesk : base de polices commune, voir `shared_fontdb` (MLG-156).
+         let svg = match handle.data() {
+             svg::Data::Path(path) => fs::read_to_string(path)
+                 .ok()
+                 .and_then(|contents| {
++                    let options = svg_options(contents.as_bytes());
+                     usvg::Tree::from_str(&contents, &options).ok()
+                 })
+                 .map(Svg::Loaded)
+                 .unwrap_or(Svg::NotFound),
+             svg::Data::Bytes(bytes) => {
++                let options = svg_options(bytes);
+                 match usvg::Tree::from_data(bytes, &options) {
+                     Ok(tree) => Svg::Loaded(tree),
+                     Err(_) => Svg::NotFound,
+--- a/src/window/compositor.rs
++++ b/src/window/compositor.rs
+@@ -88,10 +88,36 @@
+             force_fallback_adapter: false,
+         };
+ 
+-        let adapter =
+-            instance.request_adapter(&adapter_options).await.map_err(
++        // hyprdesk : adaptateur imposé par son identifiant PCI
++        // (`HYPRDESK_WGPU_PCI=10de:2488`), compatible avec la surface ; sinon
++        // le choix habituel de wgpu.
++        let wanted = std::env::var("HYPRDESK_WGPU_PCI").ok().and_then(|v| {
++            let (vendor, device) = v.trim().split_once(':')?;
++            Some((
++                u32::from_str_radix(vendor, 16).ok()?,
++                u32::from_str_radix(device, 16).ok()?,
++            ))
++        });
++        let chosen = wanted.and_then(|(vendor, device)| {
++            instance
++                .enumerate_adapters(settings.backends)
++                .into_iter()
++                .find(|a| {
++                    let info = a.get_info();
++                    info.vendor == vendor
++                        && info.device == device
++                        && compatible_surface
++                            .as_ref()
++                            .is_none_or(|s| a.is_surface_supported(s))
++                })
++        });
++
++        let adapter = match chosen {
++            Some(adapter) => adapter,
++            None => instance.request_adapter(&adapter_options).await.map_err(
+                 |_error| Error::NoAdapterFound(format!("{adapter_options:?}")),
+-            )?;
++            )?,
++        };
+ 
+         log::info!("Selected: {:#?}", adapter.get_info());
+ 
+@@ -323,10 +349,22 @@
+         width: u32,
+         height: u32,
+     ) {
++        // hyprdesk (MLG-275) : l'image de la surface peut être recopiée,
++        // pour que le verre réfracte ce qui est déjà dessiné derrière lui ;
++        // seulement si la surface le permet.
++        let copy = surface
++            .get_capabilities(&self.adapter)
++            .usages
++            .contains(wgpu::TextureUsages::COPY_SRC);
++        let usage = if copy {
++            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
++        } else {
++            wgpu::TextureUsages::RENDER_ATTACHMENT
++        };
+         surface.configure(
+             &self.engine.device,
+             &wgpu::SurfaceConfiguration {
+-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
++                usage,
+                 format: self.format,
+                 present_mode: self.settings.present_mode,
+                 width,

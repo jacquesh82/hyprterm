@@ -1,0 +1,30 @@
+# Généré par scripts/miroir.sh de hyprdesk (https://github.com/jacquesh82/hyprdesk),
+# qui fait foi : une modification faite ici serait écrasée à la synchronisation
+# suivante. Proposez-la plutôt à hyprdesk.
+[workspace]
+resolver = "3"
+members = [
+    "crates/hyprdesk-term",
+    "crates/hyprterm-vt",
+    "crates/hyprterm-pty",
+    "crates/hyprterm-view",
+    "crates/hyprdesk-theme-client",
+    "crates/hyprdesk-i18n",
+]
+default-members = ["crates/hyprdesk-term"]
+
+# Correctifs d'iced repris de hyprdesk (vendor/*/HYPRDESK.md).
+[patch.crates-io]
+iced_wgpu = { path = "vendor/iced_wgpu" }
+iced_graphics = { path = "vendor/iced_graphics" }
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
+
+[profile.release]
+strip = "symbols"
+
+# Paquets (scripts/package.sh, PKGBUILD) : LTO complet, une seule unité de
+# compilation (environ −25 % ; compilation bien plus longue).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
