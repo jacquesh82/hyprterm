@@ -2,6 +2,8 @@
 //! panneaux. Les terminaux sont rangés à part (`terms`) ; un onglet ne tient
 //! que leurs numéros, ce qui permet de le déplacer d'une fenêtre à l'autre.
 
+use crate::dock::{self, Drop};
+use crate::hypr;
 use crate::ipc::{self, Request, Server};
 use crate::shortcuts::Action;
 use crate::term::{self, Effect, Term, TermId};
@@ -15,6 +17,7 @@ use iced::{Color, Element, Point, Size, Subscription, Task, Theme, event, stream
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const APP_ID: &str = "io.github.jacquesh82.HyprTerm";
 
@@ -112,6 +115,18 @@ pub enum Message {
     MoveTabTo(window::Id, usize, window::Id),
     /// Réponse à « Fermer quand même ? ».
     Confirm(window::Id, bool),
+    /// Fenêtres et bureaux relevés quand un onglet quitte sa barre.
+    Scene(Option<Box<hypr::Scene>>),
+    /// Pendant qu'un onglet est tiré hors de sa barre : où est le curseur ?
+    DragTick,
+    Cursor(Option<(f32, f32)>),
+    /// Poignée d'un panneau pressée : il part avec le pointeur.
+    PaneGrip(window::Id, TermId),
+    /// Onglet (ou panneau) relâché hors de sa barre, curseur à cette
+    /// position du bureau.
+    Dropped(window::Id, TabDrag, Option<(f32, f32)>),
+    /// Adresse Hyprland de la fenêtre qui vient de prendre la main.
+    Address(window::Id, Option<Box<hypr::Client>>),
     Drag(window::Id),
     ToggleMaximize(window::Id),
     Escape(window::Id),
@@ -193,9 +208,11 @@ pub struct Confirm {
 #[derive(Debug, Clone, Copy)]
 pub struct TabDrag {
     pub index: usize,
-    /// Le pointeur a quitté la barre : relâché, l'onglet part dans une
-    /// nouvelle fenêtre.
+    /// Le pointeur a quitté la barre : relâché, l'onglet va dans la
+    /// fenêtre HyprTerm sous le curseur, sinon dans une nouvelle fenêtre.
     pub out: bool,
+    /// Un seul panneau de l'onglet, pris par sa poignée.
+    pub pane: Option<TermId>,
 }
 
 pub struct Win {
@@ -206,6 +223,8 @@ pub struct Win {
     pub menu: Option<Menu>,
     pub confirm: Option<Confirm>,
     pub drag: Option<TabDrag>,
+    /// Un onglet d'une autre fenêtre survole celle-ci : où il irait.
+    pub dropping: Option<Drop>,
     pub fullscreen: bool,
 }
 
@@ -219,6 +238,7 @@ impl Win {
             menu: None,
             confirm: None,
             drag: None,
+            dropping: None,
             fullscreen: false,
         }
     }
@@ -232,7 +252,7 @@ impl Win {
     }
 
     /// Taille de la zone des panneaux.
-    fn body(&self) -> Size {
+    pub fn body(&self) -> Size {
         Size::new(self.size.width, (self.size.height - BAR_HEIGHT).max(1.0))
     }
 
@@ -274,6 +294,11 @@ pub struct App {
     palette: Option<Palette>,
     /// Dernière fenêtre active (`--tab` y ouvre l'onglet).
     last: Option<window::Id>,
+    /// Fenêtres et bureaux de Hyprland pendant qu'un onglet est tiré hors de
+    /// sa barre.
+    scene: Option<hypr::Scene>,
+    /// Adresse Hyprland de chaque fenêtre, apprise quand elle prend la main.
+    addresses: HashMap<window::Id, String>,
 }
 
 pub fn window_settings() -> window::Settings {
@@ -302,6 +327,8 @@ impl App {
             chrome: Chrome::default(),
             palette: None,
             last: None,
+            scene: None,
+            addresses: HashMap::new(),
         };
         if let Ok(p) = ThemeClient::new().palette() {
             app.apply_palette(&p);
@@ -555,6 +582,176 @@ impl App {
         Task::none()
     }
 
+    /// La fenêtre dont un onglet (ou un panneau) est tiré hors de la barre.
+    fn dragged_out(&self) -> Option<(window::Id, TabDrag)> {
+        self.windows
+            .iter()
+            .find_map(|(id, w)| w.drag.filter(|d| d.out).map(|d| (*id, d)))
+    }
+
+    fn clear_dropping(&mut self) {
+        for w in self.windows.values_mut() {
+            w.dropping = None;
+        }
+    }
+
+    /// La fenêtre de Hyprland qui est l'une des nôtres.
+    fn window_of(&self, c: &hypr::Client) -> Option<window::Id> {
+        if let Some((w, _)) = self.addresses.iter().find(|(_, a)| **a == c.address) {
+            return Some(*w);
+        }
+        // Jamais vue avec la main : la seule fenêtre inconnue de cette taille.
+        let mut same = self.windows.iter().filter(|(id, win)| {
+            !self.addresses.contains_key(id)
+                && (win.size.width - c.size[0]).abs() < 2.0
+                && (win.size.height - c.size[1]).abs() < 2.0
+        });
+        let (id, _) = same.next()?;
+        same.next().is_none().then_some(*id)
+    }
+
+    /// Notre fenêtre sous le curseur (position du bureau), et la place du
+    /// curseur dedans.
+    fn under(&self, at: Option<(f32, f32)>) -> Option<(window::Id, Point)> {
+        let (x, y) = at?;
+        let c = self.scene.as_ref()?.top_at(x, y)?;
+        if !c.ours(APP_ID) {
+            return None;
+        }
+        Some((self.window_of(c)?, Point::new(x - c.at[0], y - c.at[1])))
+    }
+
+    fn over(&self, at: Option<(f32, f32)>) -> Option<window::Id> {
+        self.under(at).map(|(w, _)| w)
+    }
+
+    /// Fenêtre HyprTerm sous le curseur et zone visée dedans. Un onglet ne
+    /// vise que les autres fenêtres ; un panneau aussi la sienne, hors de
+    /// lui-même.
+    fn drop_target(
+        &self,
+        from: window::Id,
+        drag: TabDrag,
+        at: Option<(f32, f32)>,
+    ) -> Option<(window::Id, Drop)> {
+        let (to, local) = self.under(at)?;
+        if to == from && drag.pane.is_none() {
+            return None;
+        }
+        let win = self.windows.get(&to)?;
+        let regions = win
+            .tab()
+            .map(|t| dock::regions(&t.panes, win.body(), PANE_SPACING))
+            .unwrap_or_default();
+        let drop = dock::zone(
+            local,
+            BAR_HEIGHT,
+            crate::ui::tab_width(win),
+            win.tabs.len(),
+            &regions,
+        )?;
+        if to == from
+            && let Some(own) = drag.pane.and_then(|id| win.tab()?.pane_of(id))
+            && let Drop::Split(p, _) | Drop::Center(p) = drop
+            && p == own
+        {
+            return None;
+        }
+        Some((to, drop))
+    }
+
+    /// Range l'onglet `i` de `from` dans `to` : panneau greffé près d'un
+    /// bord, sinon onglet. Ses terminaux continuent ; `from` vide se ferme.
+    fn dock(&mut self, from: window::Id, i: usize, to: window::Id, drop: Drop) -> Task<Message> {
+        if from == to || !self.windows.contains_key(&to) {
+            return Task::none();
+        }
+        let Some(win) = self.windows.get_mut(&from) else {
+            return Task::none();
+        };
+        let Some(tab) = win.take_tab(i) else {
+            return Task::none();
+        };
+        let empty = win.tabs.is_empty();
+        self.place(to, tab, drop);
+        let focus = window::gain_focus(to);
+        if empty {
+            Task::batch([window::close(from), focus])
+        } else {
+            focus
+        }
+    }
+
+    /// Pose un onglet dans une fenêtre qui existe : greffé sur un panneau
+    /// pour un bord, sinon onglet.
+    fn place(&mut self, to: window::Id, tab: Tab, drop: Drop) {
+        let target = self.windows.get_mut(&to).expect("fenêtre");
+        target.dropping = None;
+        let moved = tab.focused_term();
+        let grafted = match drop {
+            Drop::Split(pane, edge) => target.tab_mut().and_then(|t| {
+                let panes = dock::graft(&t.panes, pane, edge, &tab.panes)?;
+                t.panes = panes;
+                t.focus = moved
+                    .and_then(|id| t.pane_of(id))
+                    .or_else(|| t.panes.iter().next().map(|(p, _)| *p))?;
+                Some(())
+            }),
+            Drop::Tab(_) | Drop::Center(_) => None,
+        };
+        if grafted.is_none() {
+            let at = match drop {
+                Drop::Tab(k) => k.min(target.tabs.len()),
+                _ => (target.active + 1).min(target.tabs.len()),
+            };
+            target.tabs.insert(at, tab);
+            target.select(at);
+        }
+    }
+
+    /// Déplace un panneau pris par sa poignée : vers une zone (de sa fenêtre
+    /// ou d'une autre), sinon dans une nouvelle fenêtre. Son terminal
+    /// continue.
+    fn move_pane(
+        &mut self,
+        from: window::Id,
+        id: TermId,
+        to: Option<(window::Id, Drop)>,
+    ) -> Task<Message> {
+        let Some(win) = self.windows.get_mut(&from) else {
+            return Task::none();
+        };
+        let Some(i) = win.tabs.iter().position(|t| t.pane_of(id).is_some()) else {
+            return Task::none();
+        };
+        let t = &mut win.tabs[i];
+        if t.panes.len() < 2 {
+            // Seul dans son onglet : c'est l'onglet qui part.
+            return match to {
+                Some((to, drop)) if to != from => self.dock(from, i, to, drop),
+                Some(_) => Task::none(),
+                None => self.update(Message::DetachTab(from, i)),
+            };
+        }
+        let Some(pane) = t.pane_of(id) else {
+            return Task::none();
+        };
+        t.panes.restore();
+        if let Some((_, sibling)) = t.panes.close(pane)
+            && t.focus == pane
+        {
+            t.focus = sibling;
+        }
+        let tab = Tab::new(id);
+        match to {
+            Some((to, drop)) if self.windows.contains_key(&to) => {
+                self.place(to, tab, drop);
+                window::gain_focus(to)
+            }
+            _ => self.open_window(tab),
+        }
+    }
+
     fn act(&mut self, w: window::Id, a: Action) -> Task<Message> {
         use Action::*;
         let Some(win) = self.windows.get_mut(&w) else {
@@ -750,9 +947,25 @@ impl App {
                         if let Some(t) = win.tabs.get_mut(i) {
                             t.bell = false;
                         }
+                        // Hyprland vient de lui donner la main : c'est sa
+                        // fenêtre active, dont on retient l'adresse.
+                        return Task::perform(hypr::active(), move |c| {
+                            Message::Address(w, c.map(Box::new))
+                        });
                     }
                 }
             }
+            Message::Address(w, Some(c)) => {
+                trace(format_args!(
+                    "focus {w:?} = {} (pid {}, {})",
+                    c.address, c.pid, c.class
+                ));
+                if c.ours(APP_ID) && self.windows.get(&w).is_some_and(|win| win.focused) {
+                    self.addresses.retain(|_, a| *a != c.address);
+                    self.addresses.insert(w, c.address);
+                }
+            }
+            Message::Address(_, None) => {}
             Message::WindowSize(w, s) => {
                 if let Some(win) = self.windows.get_mut(&w) {
                     win.size = s;
@@ -760,6 +973,7 @@ impl App {
             }
             Message::CloseRequested(w) => return self.close(w, Closing::Window, false),
             Message::WindowClosed(w) => {
+                self.addresses.remove(&w);
                 if let Some(win) = self.windows.remove(&w) {
                     for id in win.terms() {
                         self.terms.remove(&id);
@@ -791,12 +1005,14 @@ impl App {
                     win.drag = Some(TabDrag {
                         index: i,
                         out: false,
+                        pane: None,
                     });
                 }
             }
             Message::TabEnter(w, i) => {
                 if let Some(win) = self.windows.get_mut(&w)
                     && let Some(d) = &mut win.drag
+                    && d.pane.is_none()
                 {
                     d.out = false;
                     if d.index != i && i < win.tabs.len() && d.index < win.tabs.len() {
@@ -805,20 +1021,110 @@ impl App {
                         d.index = i;
                         win.active = i;
                     }
+                    // Revenu dans sa barre : plus rien ailleurs.
+                    self.clear_dropping();
                 }
             }
             Message::BarExit(w) => {
-                if let Some(d) = self.windows.get_mut(&w).and_then(|w| w.drag.as_mut()) {
+                if let Some(d) = self.windows.get_mut(&w).and_then(|w| w.drag.as_mut())
+                    && d.pane.is_none()
+                {
                     d.out = true;
+                    return Task::perform(hypr::scene(), |s| Message::Scene(s.map(Box::new)));
+                }
+            }
+            Message::Scene(s) => {
+                trace(format_args!(
+                    "scene: {} clients, visible {:?}",
+                    s.as_ref().map_or(0, |s| s.clients.len()),
+                    s.as_ref().map(|s| &s.visible)
+                ));
+                if self.dragged_out().is_some() {
+                    self.scene = s.map(|s| *s);
+                }
+            }
+            Message::DragTick => {
+                if self.dragged_out().is_some() {
+                    return Task::perform(hypr::cursor(), Message::Cursor);
+                }
+            }
+            Message::Cursor(at) => {
+                let target = self
+                    .dragged_out()
+                    .and_then(|(from, d)| self.drop_target(from, d, at));
+                trace(format_args!("cursor {at:?} -> {target:?}"));
+                self.clear_dropping();
+                if let Some((w, drop)) = target
+                    && let Some(win) = self.windows.get_mut(&w)
+                {
+                    win.dropping = Some(drop);
                 }
             }
             Message::Release(w) => {
+                // Hyprland garde le pointeur à la fenêtre de l'appui : le
+                // relâchement arrive ici même au-dessus d'une autre fenêtre.
                 let drag = self.windows.get_mut(&w).and_then(|w| w.drag.take());
+                trace(format_args!(
+                    "release in {w:?}, drag {drag:?}, scene {}",
+                    self.scene.is_some()
+                ));
                 if let Some(d) = drag
                     && d.out
                 {
-                    return self.update(Message::DetachTab(w, d.index));
+                    self.clear_dropping();
+                    if self.scene.is_none() {
+                        // Sans Hyprland, pas d'autre fenêtre à viser : un
+                        // onglet se détache, un panneau reste où il est.
+                        return match d.pane {
+                            None => self.update(Message::DetachTab(w, d.index)),
+                            Some(_) => Task::none(),
+                        };
+                    }
+                    // Position au moment du relâchement, pas celle d'il y a
+                    // un battement.
+                    return Task::perform(hypr::cursor(), move |at| Message::Dropped(w, d, at));
                 }
+            }
+            Message::PaneGrip(w, id) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    win.menu = None;
+                    let index = win.active;
+                    if let Some(t) = win.tab_mut()
+                        && let Some(p) = t.pane_of(id)
+                    {
+                        t.focus = p;
+                        win.drag = Some(TabDrag {
+                            index,
+                            out: true,
+                            pane: Some(id),
+                        });
+                        return Task::perform(hypr::scene(), |s| Message::Scene(s.map(Box::new)));
+                    }
+                }
+            }
+            Message::Dropped(w, d, at) => {
+                let target = self.drop_target(w, d, at);
+                let over = self.over(at);
+                trace(format_args!(
+                    "dropped from {w:?} at {at:?} -> {target:?}; addresses {:?}; ours {:?}",
+                    self.addresses,
+                    self.scene.as_ref().map(|s| s
+                        .clients
+                        .iter()
+                        .filter(|c| c.ours(APP_ID))
+                        .map(|c| (&c.address, c.at, c.size, c.workspace.id))
+                        .collect::<Vec<_>>())
+                ));
+                self.scene = None;
+                return match (d.pane, target) {
+                    (None, Some((to, drop))) => self.dock(w, d.index, to, drop),
+                    (None, None) => self.update(Message::DetachTab(w, d.index)),
+                    (Some(id), Some(to)) => self.move_pane(w, id, Some(to)),
+                    // Panneau relâché sur une fenêtre HyprTerm hors de toute
+                    // zone (sur lui-même, entre deux panneaux) : il reste.
+                    (Some(_), None) if over.is_some() => Task::none(),
+                    (Some(id), None) => self.move_pane(w, id, None),
+                };
             }
             Message::Context(w, id, c) => {
                 if let Some(win) = self.windows.get_mut(&w) {
@@ -951,6 +1257,10 @@ impl App {
             window::close_requests().map(Message::CloseRequested),
             event::listen_with(events),
         ];
+        // Un onglet tiré hors de sa barre : le curseur est suivi par Hyprland.
+        if self.scene.is_some() && self.dragged_out().is_some() {
+            subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::DragTick));
+        }
         if let Some(s) = &self.server {
             subs.push(
                 Subscription::run_with(s.clone(), ipc::subscription)
@@ -966,6 +1276,15 @@ impl App {
                 .map(|t| Subscription::run_with(t.id, term::output)),
         );
         Subscription::batch(subs)
+    }
+}
+
+/// Trace du glisser entre fenêtres, sur la sortie d'erreur, quand
+/// `HYPRTERM_TRACE_DND` est posée (MLG-496).
+fn trace(args: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("HYPRTERM_TRACE_DND").is_some()) {
+        eprintln!("hyprterm dnd: {args}");
     }
 }
 
