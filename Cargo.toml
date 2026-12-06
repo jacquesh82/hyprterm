@@ -10,6 +10,8 @@ members = [
     "crates/hyprterm-view",
     "crates/hyprdesk-theme-client",
     "crates/hyprdesk-i18n",
+    "crates/hyprdesk-dnd",
+    "crates/hyprdesk-files",
 ]
 default-members = ["crates/hyprdesk-term"]
 
@@ -18,6 +20,7 @@ default-members = ["crates/hyprdesk-term"]
 iced_wgpu = { path = "vendor/iced_wgpu" }
 iced_graphics = { path = "vendor/iced_graphics" }
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [profile.release]
 strip = "symbols"
