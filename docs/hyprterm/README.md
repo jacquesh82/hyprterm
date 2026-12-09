@@ -71,6 +71,85 @@ Fermer un terminal où tourne encore un programme lancé depuis le shell (`vim`,
 Clic droit dans un terminal (quand le programme ne prend pas la souris) ou
 Maj+F10 : copier, coller, ouvrir ou copier un lien, partager, fermer.
 
+## Complétion à la saisie
+
+À l'invite du shell, dès deux lettres tapées, une liste s'ouvre sous le
+curseur avec ce qui peut finir le mot : les fichiers et dossiers du dossier
+courant (ou du chemin commencé), les commandes du `PATH` en début de ligne,
+et les mots déjà affichés dans le terminal — nom de branche, fichier d'un
+message d'erreur, identifiant —, les plus récents d'abord.
+
+| Touche | Effet |
+|---|---|
+| Bas | Entrer dans la liste, proposition suivante |
+| Haut | Proposition précédente ; au-dessus de la première, retour à la frappe |
+| Entrée, Tab | Valider la proposition choisie |
+| Échap | Fermer la liste |
+| Ctrl+Espace | Ouvrir la liste à la demande, même sans rien de tapé |
+
+Tant qu'aucune proposition n'est choisie, Entrée, Tab, Haut et Échap vont au
+shell comme d'habitude : la liste ne gêne ni la complétion du shell ni son
+historique. Un clic sur une proposition la valide aussi.
+
+**Ctrl+clic sur un mot** de l'écran l'insère à l'invite, sans le retaper ni
+le copier ; s'il prolonge le mot en cours de frappe, il le finit. Sur un
+lien, Ctrl+clic ouvre toujours le lien.
+
+La liste ne s'offre qu'au shell : pas dans vim, less ou un programme lancé
+depuis lui. HyprTerm ne demande rien au shell et ne lit pas son historique.
+L'option se coupe dans le menu ≡ → « Complétion à la saisie » (Ctrl+clic sur
+un mot compris) ; le choix est retenu dans
+`~/.local/state/hyprterm/options.json`.
+
+## Suggestion de l'historique (texte fantôme)
+
+Pendant que vous tapez une commande, HyprTerm montre en gris, après le
+curseur, la suite la plus probable — comme un éditeur de code. Rien n'est
+écrit dans le shell tant que vous n'acceptez pas.
+
+| Touche | Effet |
+|---|---|
+| `→` ou `Fin` | accepter toute la suite |
+| `Ctrl+→` | accepter le mot suivant |
+| toute autre touche | continuer à taper : la suite se recalcule |
+
+- La suite vient de vos commandes passées, jamais d'un modèle : l'historique
+  de bash, zsh et fish, et celui que HyprTerm tient lui-même
+  (`~/.local/state/hyprterm/history.jsonl`, lisible par vous seul), où chaque
+  commande est notée avec son dossier.
+- Ordre de préférence : une commande déjà lancée dans le même dossier, puis
+  celle qui suit d'habitude la commande précédente, puis la plus récente. Une
+  commande que le shell n'a pas trouvée (faute de frappe) n'est plus
+  proposée.
+- Une commande tapée avec une espace en tête n'est ni notée ni proposée.
+- Il faut l'intégration au shell (ci-dessous) : sans elle HyprTerm ne sait
+  pas où commence la ligne de commande, et ne propose rien. Aujourd'hui,
+  c'est donc bash ; fish a son propre texte fantôme.
+- Quand une suite est proposée, la liste de complétion ne s'ouvre plus
+  d'elle-même ; `Ctrl+Espace` l'ouvre toujours.
+- L'option se coupe dans le menu ≡ → « Suggestion de l'historique » ; coupée,
+  HyprTerm ne note plus les commandes.
+
+## Intégration au shell
+
+Quand HyprTerm lance votre shell de connexion et que c'est bash, il y charge
+un petit script qui lui fait marquer l'invite, le début de la saisie, la
+commande lancée et son code de sortie (OSC 133), et annoncer son dossier
+(OSC 7). HyprTerm sait ainsi exactement ce qui est en cours de saisie.
+
+- Aucun de vos fichiers n'est modifié : le script vit dans
+  `$XDG_RUNTIME_DIR/hyprterm/shell-integration/` et arrive par
+  l'environnement (`ENV` et `--posix`, méthode de kitty). Vos fichiers de
+  démarrage (`/etc/profile`, `~/.bash_profile`, `~/.bashrc`…) sont lus comme
+  d'habitude, et une invite recomposée à chaque fois (starship) est gérée.
+- Une commande tapée avec une espace en tête, que bash ne garde pas dans son
+  historique, n'est pas annoncée à HyprTerm.
+- fish (4 et suivants) émet déjà ces marques : rien n'y est chargé. Les
+  autres shells (zsh compris, pour l'instant) et les commandes lancées par
+  `-e` ne reçoivent rien.
+- L'option se coupe dans le menu ≡ → « Intégration au shell » ; elle vaut
+  pour les terminaux ouverts ensuite.
+
 ## Raccourcis
 
 Ceux de kitty (`kitty_mod` = Ctrl+Maj) et de gnome-terminal. Quand ils
@@ -103,6 +182,7 @@ sur le clavier : Alt+1 est la touche « & » d'un clavier AZERTY.
 | F11, Ctrl+Maj+F11 | Plein écran | gnome-terminal, kitty |
 | Ctrl+Maj+F10 | Agrandir la fenêtre | kitty |
 | Maj+F10, touche Menu | Menu contextuel | gnome-terminal |
-| Ctrl+clic | Ouvrir le lien | les deux |
+| Ctrl+clic | Ouvrir le lien ; sur un autre mot, l'insérer à l'invite | les deux, HyprTerm |
+| Ctrl+Espace | Ouvrir la liste de complétion | HyprTerm |
 
 Les profils (MLG-453) les rendront réglables.
