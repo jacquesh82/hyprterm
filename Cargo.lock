@@ -1175,16 +1175,23 @@ version = "0.1.0"
 dependencies = [
  "hyprdesk-files",
  "iced",
+ "libc",
  "raw-window-handle",
  "smithay-clipboard",
+ "tempfile",
+ "tokio",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
+ "zbus",
 ]
 
 [[package]]
 name = "hyprdesk-files"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -3115,8 +3122,10 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -4176,6 +4185,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

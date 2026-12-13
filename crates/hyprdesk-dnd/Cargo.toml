@@ -19,3 +19,14 @@ raw-window-handle = "0.6"
 smithay-clipboard = "0.7"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
+# Dialogue rattaché à une autre application : xdg-foreign v2 (unstable) et
+# xdg-dialog v1 (staging), MLG-600.
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+# Fichiers offerts aux applications Flatpak par le portail de transfert
+# (application/vnd.portal.filetransfer), MLG-599.
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"
