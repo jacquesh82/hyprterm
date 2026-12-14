@@ -2,7 +2,7 @@
 //! lieu de barre de titre (comme gnome-terminal), les panneaux, les menus et
 //! la carte « Fermer quand même ? ».
 
-use crate::app::{App, BAR_HEIGHT, Chrome, Closing, Menu, Message, PANE_SPACING, Popup, Win};
+use crate::app::{App, BAR_HEIGHT, Chrome, Closing, Menu, Message, PANE_SPACING, Popup, Tab, Win};
 use crate::complete::Kind;
 use crate::dock::{self, Drop};
 use crate::shortcuts::{self, Action};
@@ -119,18 +119,11 @@ fn tab_bar<'a>(app: &'a App, id: window::Id, win: &'a Win) -> Element<'a, Messag
             bar = bar.push(marker());
         }
         let active = i == win.active;
-        let label = tab
-            .focused_term()
-            .and_then(|t| app.terms.get(&t))
-            .map(|t| {
-                let l = t.label();
-                if t.exited {
-                    tr!("{t} — terminé", t = l)
-                } else {
-                    l
-                }
-            })
-            .unwrap_or_default();
+        // Onglet dont le menu est ouvert : marqué sans devenir le courant.
+        let pointed = !active && matches!(win.menu, Some(Menu::Tab { index, .. }) if index == i);
+        // Onglet visé par un onglet tiré : relâché, celui-ci s'y joint.
+        let target = win.drag.is_some_and(|d| !d.out && d.onto == Some(i));
+        let label = tab_label(app, tab);
         let panes = tab.panes.len();
         let mark: Element<'_, Message> = if tab.bell {
             text("●").size(10).color(c.danger).into()
@@ -150,12 +143,13 @@ fn tab_bar<'a>(app: &'a App, id: window::Id, win: &'a Win) -> Element<'a, Messag
             .style(move |_, s| ghost(c, s));
         let inner = row![
             mark,
-            container(
-                text(label)
-                    .size(13)
-                    .wrapping(Wrapping::None)
-                    .color(if active { c.fg } else { c.muted })
-            )
+            container(text(label).size(13).wrapping(Wrapping::None).color(
+                if active || pointed || target {
+                    c.fg
+                } else {
+                    c.muted
+                }
+            ))
             .width(Length::Fill)
             .clip(true),
             count,
@@ -169,19 +163,46 @@ fn tab_bar<'a>(app: &'a App, id: window::Id, win: &'a Win) -> Element<'a, Messag
             .height(Length::Fill)
             .align_y(Alignment::Center)
             .style(move |_| container::Style {
-                background: active.then(|| Background::from(c.tab_active)),
+                background: if target {
+                    Some(Background::from(Color { a: 0.3, ..c.accent }))
+                } else if active {
+                    Some(Background::from(c.tab_active))
+                } else if pointed {
+                    Some(Background::from(Color {
+                        a: c.tab_active.a * 0.5,
+                        ..c.tab_active
+                    }))
+                } else {
+                    None
+                },
                 border: Border {
-                    color: if active { c.border } else { Color::TRANSPARENT },
-                    width: if active { 1.0 } else { 0.0 },
+                    color: if target {
+                        c.accent
+                    } else if active {
+                        c.border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if target {
+                        2.0
+                    } else if active {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     radius: iced::border::Radius::new(0).top(8),
                 },
                 ..Default::default()
             });
+        let area = mouse_area(cell).on_press(Message::TabPress(id, i));
+        // La position sous le pointeur ne sert qu'en tirant un onglet.
+        let area = if win.drag.is_some_and(|d| d.pane.is_none()) {
+            area.on_move(move |p| Message::TabMove(id, i, p.x))
+        } else {
+            area
+        };
         bar = bar.push(
-            mouse_area(cell)
-                .on_press(Message::TabPress(id, i))
-                .on_enter(Message::TabEnter(id, i))
-                .on_middle_press(Message::CloseTabAt(id, i))
+            area.on_middle_press(Message::CloseTabAt(id, i))
                 .on_right_press(Message::TabMenu(id, i)),
         );
     }
@@ -527,6 +548,34 @@ enum Item {
     Sep,
 }
 
+/// Nom d'un onglet : le titre de son panneau courant.
+fn tab_label(app: &App, tab: &Tab) -> String {
+    tab.focused_term()
+        .and_then(|t| app.terms.get(&t))
+        .map(|t| {
+            let l = t.label();
+            if t.exited {
+                tr!("{t} — terminé", t = l)
+            } else {
+                l
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// Caractères d'un titre cité dans une entrée de menu.
+const MENU_TITLE_CHARS: usize = 20;
+
+/// Titre raccourci pour tenir sur une ligne du menu.
+fn shorten(title: &str) -> String {
+    if title.chars().count() <= MENU_TITLE_CHARS {
+        return title.to_owned();
+    }
+    let mut s: String = title.chars().take(MENU_TITLE_CHARS - 1).collect();
+    s.push('…');
+    s
+}
+
 fn entry(label: &'static str, a: Action, id: window::Id) -> Item {
     Item::Entry(label, shortcuts::label(a), Some(Message::Do(id, a)))
 }
@@ -604,19 +653,28 @@ fn menu<'a>(app: &'a App, id: window::Id, win: &'a Win, m: &Menu) -> Element<'a,
         Menu::Tab { index, at } => {
             let i = *index;
             let n = win.tabs.len();
+            // Rejoindre l'onglet courant, nommé.
+            let join = match win.tab() {
+                Some(t) if win.active != i => Item::Owned(
+                    tr!("Partager avec « {t} »", t = shorten(&tab_label(app, t))),
+                    Some(Message::JoinTab(id, i, win.active)),
+                ),
+                _ => Item::Entry("Partager avec l'onglet actif", None, None),
+            };
             let mut v = vec![
                 entry("Nouvel onglet", NewTab, id),
                 Item::Sep,
                 Item::Entry(
                     "Déplacer à gauche",
                     None,
-                    (i > 0).then_some(Message::Do(id, MoveTab(-1))),
+                    (i > 0).then_some(Message::MoveTabAt(id, i, -1)),
                 ),
                 Item::Entry(
                     "Déplacer à droite",
                     None,
-                    (i + 1 < n).then_some(Message::Do(id, MoveTab(1))),
+                    (i + 1 < n).then_some(Message::MoveTabAt(id, i, 1)),
                 ),
+                join,
                 Item::Entry(
                     "Détacher dans une nouvelle fenêtre",
                     None,
@@ -624,7 +682,7 @@ fn menu<'a>(app: &'a App, id: window::Id, win: &'a Win, m: &Menu) -> Element<'a,
                 ),
             ];
             for other in app.windows.keys().filter(|w| **w != id) {
-                let title = tr!("Déplacer vers « {t} »", t = app.title(*other));
+                let title = tr!("Déplacer vers « {t} »", t = shorten(&app.title(*other)));
                 v.push(Item::Owned(title, Some(Message::MoveTabTo(id, i, *other))));
             }
             v.push(Item::Sep);
@@ -758,11 +816,15 @@ fn item<'a>(
 ) -> Element<'a, Message> {
     let enabled = msg.is_some();
     let content = row![
-        text(label).size(13).width(Length::Fill).color(if enabled {
-            c.fg
-        } else {
-            Color { a: 0.4, ..c.fg }
-        }),
+        text(label)
+            .size(13)
+            .width(Length::Fill)
+            .wrapping(Wrapping::None)
+            .color(if enabled {
+                c.fg
+            } else {
+                Color { a: 0.4, ..c.fg }
+            }),
         text(short.unwrap_or("")).size(12).color(c.muted),
     ]
     .align_y(Alignment::Center);

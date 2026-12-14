@@ -1209,6 +1209,7 @@ name = "hyprdesk-term"
 version = "0.2.0"
 dependencies = [
  "base64",
+ "chrono",
  "hyprdesk-dnd",
  "hyprdesk-i18n",
  "hyprdesk-theme-client",
@@ -1216,6 +1217,7 @@ dependencies = [
  "hyprterm-view",
  "hyprterm-vt",
  "iced",
+ "log",
  "rustix 1.1.6",
  "serde",
  "serde_json",
