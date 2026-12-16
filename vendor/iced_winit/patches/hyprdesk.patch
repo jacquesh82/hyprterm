@@ -1,0 +1,174 @@
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -50,6 +50,19 @@
+         }
+     }
+ 
++    /// Keeps the connection of the [`Clipboard`], now tied to another window.
++    ///
++    /// hyprdesk (MLG-621): the window that opened the clipboard is closing
++    /// while others remain. Every window shares the same display, so the
++    /// connection outlives it. A new one would only receive the selection at
++    /// the next focus change.
++    pub fn reattach(&mut self, next: Arc<Window>) {
++        match &mut self.state {
++            State::Connected { window, .. } => *window = next,
++            State::Unavailable => *self = Self::connect(next),
++        }
++    }
++
+     /// Reads the current content of the [`Clipboard`] as text.
+     pub fn read(&self, kind: Kind) -> Option<String> {
+         match &self.state {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -28,6 +28,7 @@
+ 
+ pub mod clipboard;
+ pub mod conversion;
++pub mod platform;
+ 
+ mod error;
+ mod proxy;
+@@ -672,6 +673,8 @@
+                     window.state.theme_mode(),
+                 ));
+ 
++                platform::wayland::opened(id, &window.raw);
++
+                 debug::theme_changed(|| {
+                     if is_first {
+                         theme::Base::palette(window.state.theme())
+@@ -979,6 +982,9 @@
+                         window.draw_preedit();
+ 
+                         let present_span = debug::present(id);
++                        // hyprdesk : durée de la présentation, pour le
++                        // journal (HyprTerm figé au réveil d'une veille).
++                        let present_start = std::time::Instant::now();
+                         match current_compositor.present(
+                             &mut window.renderer,
+                             &mut window.surface,
+@@ -994,10 +1000,28 @@
+                                     // This is an unrecoverable error.
+                                     panic!("{error:?}");
+                                 }
++                                // hyprdesk : `Timeout` aussi (MLG-588). Au
++                                // réveil d'une veille (pilote NVIDIA), la
++                                // chaîne d'échange ne rend plus d'image :
++                                // chaque dessin attendait une seconde pour
++                                // rien, toutes les fenêtres du processus
++                                // figées. La reconfigurer en crée une neuve.
+                                 compositor::SurfaceError::Outdated
+-                                | compositor::SurfaceError::Lost => {
++                                | compositor::SurfaceError::Lost
++                                | compositor::SurfaceError::Timeout => {
+                                     present_span.finish();
+ 
++                                    // hyprdesk : trace de l'échec ; le fil
++                                    // est resté bloqué pendant l'attente.
++                                    log::warn!(
++                                        "présentation de la fenêtre {id:?} : \
++                                        {error:?} après {} ms, surface \
++                                        reconfigurée",
++                                        present_start.elapsed().as_millis()
++                                            / 100
++                                            * 100
++                                    );
++
+                                     // Reconfigure surface and try redrawing
+                                     let physical_size =
+                                         window.state.physical_size();
+@@ -1401,13 +1425,19 @@
+                 let _ = ui_caches.remove(&id);
+                 let _ = interfaces.remove(&id);
+ 
++                platform::wayland::closed(id);
++
+                 if let Some(window) = window_manager.remove(id) {
+                     if clipboard.window_id() == Some(window.raw.id()) {
+-                        *clipboard = window_manager
++                        // hyprdesk (MLG-621) : la connexion passe à une
++                        // autre fenêtre au lieu d'être refaite.
++                        match window_manager
+                             .first()
+                             .map(|window| window.raw.clone())
+-                            .map(Clipboard::connect)
+-                            .unwrap_or_else(Clipboard::unconnected);
++                        {
++                            Some(next) => clipboard.reattach(next),
++                            None => *clipboard = Clipboard::unconnected(),
++                        }
+                     }
+ 
+                     events.push((
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -0,0 +1,67 @@
++//! Accès propres à une plateforme (correctif hyprdesk, MLG-600).
++//!
++//! winit expose l'objet `xdg_toplevel` Wayland d'une fenêtre
++//! (`WindowExtWayland::xdg_toplevel`), mais iced ne transmet aux
++//! applications que les poignées `raw-window-handle` (`wl_display`,
++//! `wl_surface`). Les protocoles qui portent sur le toplevel lui-même
++//! restaient donc hors de portée : xdg-dialog (dialogue modal),
++//! xdg-toplevel-icon, xdg-toplevel-tag… Ce module les rend possibles,
++//! fenêtre par fenêtre, sans toucher au reste d'iced.
++
++/// Wayland.
++pub mod wayland {
++    use crate::core::window::Id;
++    use std::collections::HashMap;
++    use std::ffi::c_void;
++    use std::ptr::NonNull;
++    use std::sync::Mutex;
++
++    /// Pointeur de l'`xdg_toplevel` de chaque fenêtre ouverte, gardé en
++    /// adresse (le registre est partagé entre fils).
++    static TOPLEVELS: Mutex<Option<HashMap<Id, usize>>> = Mutex::new(None);
++
++    /// L'`xdg_toplevel` (pointeur `wl_proxy`) de la fenêtre `id`, à lire sur
++    /// la connexion de `raw-window-handle` (`wl_display`). `None` hors de
++    /// Wayland, pour une fenêtre fermée ou pas encore ouverte. Le pointeur
++    /// ne vaut que tant que la fenêtre vit.
++    pub fn xdg_toplevel(id: Id) -> Option<NonNull<c_void>> {
++        let map = TOPLEVELS.lock().unwrap_or_else(|e| e.into_inner());
++        map.as_ref()
++            .and_then(|m| m.get(&id))
++            .and_then(|&p| NonNull::new(p as *mut c_void))
++    }
++
++    #[allow(unused_variables)]
++    pub(crate) fn opened(id: Id, window: &winit::window::Window) {
++        #[cfg(all(
++            feature = "wayland",
++            any(
++                target_os = "linux",
++                target_os = "dragonfly",
++                target_os = "freebsd",
++                target_os = "netbsd",
++                target_os = "openbsd"
++            )
++        ))]
++        {
++            use winit::platform::wayland::WindowExtWayland;
++            if let Some(pointer) = window.xdg_toplevel() {
++                let _ = TOPLEVELS
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner())
++                    .get_or_insert_with(HashMap::new)
++                    .insert(id, pointer.as_ptr() as usize);
++            }
++        }
++    }
++
++    pub(crate) fn closed(id: Id) {
++        if let Some(map) = TOPLEVELS
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .as_mut()
++        {
++            let _ = map.remove(&id);
++        }
++    }
++}

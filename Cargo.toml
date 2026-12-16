@@ -8,8 +8,10 @@ members = [
     "crates/hyprterm-vt",
     "crates/hyprterm-pty",
     "crates/hyprterm-view",
+    "crates/hyprterm-plugin",
     "crates/hyprdesk-theme-client",
     "crates/hyprdesk-i18n",
+    "crates/hyprdesk-keyring",
     "crates/hyprdesk-dnd",
     "crates/hyprdesk-files",
 ]
@@ -21,6 +23,7 @@ iced_wgpu = { path = "vendor/iced_wgpu" }
 iced_graphics = { path = "vendor/iced_graphics" }
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
+iced_winit = { path = "vendor/iced_winit" }
 
 [profile.release]
 strip = "symbols"
